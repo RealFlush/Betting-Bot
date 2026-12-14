@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Секреты и окружение
+.env
+.env.*
+!.env.example
+
+# IDE и ОС
+.idea/
+.vscode/
+.DS_Store
+
+# Логи и данные
+*.log
+logs/
+data/
