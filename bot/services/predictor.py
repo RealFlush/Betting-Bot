@@ -1,15 +1,37 @@
 import asyncio
+import json
 import logging
 
 from mistralai import Mistral
 
 from bot.config import Config
 from bot.prompts.system_prompt import build_system_prompt
+from bot.services.search import web_search
 
 logger = logging.getLogger(__name__)
 
-AGENT_NAME = "Betting Predictor AI"
-AGENT_DESCRIPTION = "ИИ-аналитик футбольных матчей для прогнозов и ставок"
+MAX_TOOL_ROUNDS = 6
+
+SEARCH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "web_search",
+        "description": (
+            "Поиск актуальной информации в интернете: статистика матчей, "
+            "травмы, составы, коэффициенты, погода, новости команд."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Поисковый запрос (можно на любом языке)",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
 
 
 class PredictionError(Exception):
@@ -20,65 +42,83 @@ class Predictor:
     def __init__(self, config: Config) -> None:
         self.config = config
         self._client = Mistral(api_key=config.mistral_api_key)
-        self._model = config.model
         self._system_prompt = build_system_prompt(
             ref_link=config.ref_link,
             group_link=config.group_link,
             promo_code=config.promo_code,
         )
-        self._agent_id: str | None = None
-        self._lock = asyncio.Lock()
 
     async def predict(self, request_text: str) -> str:
-        agent_id = await self._ensure_agent()
         try:
-            conversation = await asyncio.to_thread(
-                self._client.beta.conversations.start,
-                agent_id=agent_id,
-                inputs=request_text,
-            )
-        except Exception as exc:
-            logger.warning("Conversations API failed: %s", exc)
+            return await asyncio.to_thread(self._predict_sync, request_text)
+        except PredictionError:
+            raise
+        except Exception:
+            logger.exception("Prediction failed")
             raise PredictionError(
                 "Не удалось получить ответ от Mistral AI. "
-                "Проверьте ключ MISTRAL_API_KEY и лимиты подписки."
-            ) from exc
-        text = _extract_text(conversation)
+                "Проверьте MISTRAL_API_KEY и лимиты подписки."
+            ) from None
+
+    def _predict_sync(self, request_text: str) -> str:
+        messages: list = [
+            {"role": "system", "content": self._system_prompt},
+            {"role": "user", "content": request_text},
+        ]
+
+        for _ in range(MAX_TOOL_ROUNDS):
+            response = self._client.chat.complete(
+                model=self.config.model,
+                messages=messages,
+                tools=[SEARCH_TOOL],
+            )
+            message = response.choices[0].message
+            tool_calls = getattr(message, "tool_calls", None)
+            if not tool_calls:
+                text = (message.content or "").strip()
+                if not text:
+                    raise PredictionError(
+                        "Модель вернула пустой ответ. Попробуйте переформулировать запрос."
+                    )
+                return text
+
+            messages.append(message)
+            for tool_call in tool_calls:
+                result = self._run_tool(tool_call)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "name": "web_search",
+                        "content": result,
+                        "tool_call_id": tool_call.id,
+                    }
+                )
+
+        return self._final_answer(messages)
+
+    def _final_answer(self, messages: list) -> str:
+        response = self._client.chat.complete(
+            model=self.config.model,
+            messages=messages
+            + [{"role": "user", "content": "Данных достаточно. Сформируй финальный отчёт."}],
+        )
+        text = (response.choices[0].message.content or "").strip()
         if not text:
-            raise PredictionError("Модель вернула пустой ответ. Попробуйте переформулировать запрос.")
+            raise PredictionError(
+                "Модель вернула пустой ответ. Попробуйте переформулировать запрос."
+            )
         return text
 
-    async def _ensure_agent(self) -> str:
-        async with self._lock:
-            if self._agent_id is None:
-                try:
-                    agent = await asyncio.to_thread(
-                        self._client.beta.agents.create,
-                        name=AGENT_NAME,
-                        description=AGENT_DESCRIPTION,
-                        model=self._model,
-                        instructions=self._system_prompt,
-                        tools=[{"type": "web_search"}],
-                    )
-                except Exception as exc:
-                    logger.error("Failed to create Mistral agent: %s", exc)
-                    raise PredictionError(
-                        "Не удалось создать агента Mistral AI. "
-                        "Проверьте MISTRAL_API_KEY и доступность Agents API."
-                    ) from exc
-                self._agent_id = agent.id
-            return self._agent_id
-
-
-def _extract_text(conversation) -> str:
-    parts: list[str] = []
-    for output in getattr(conversation, "outputs", None) or []:
-        content = getattr(output, "content", None) or []
-        for chunk in content:
-            if isinstance(chunk, str):
-                parts.append(chunk)
-                continue
-            text = getattr(chunk, "text", None)
-            if text:
-                parts.append(text)
-    return "\n".join(parts).strip()
+    def _run_tool(self, tool_call) -> str:
+        function = tool_call.function
+        if function.name != "web_search":
+            return f"Ошибка: неизвестный инструмент {function.name}."
+        try:
+            arguments = json.loads(function.arguments or "{}")
+        except json.JSONDecodeError:
+            return "Ошибка: некорректные аргументы поиска."
+        query = str(arguments.get("query", "")).strip()
+        if not query:
+            return "Ошибка: пустой поисковый запрос."
+        logger.info("web_search: %s", query)
+        return web_search(query, self.config)
