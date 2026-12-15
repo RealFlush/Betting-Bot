@@ -66,6 +66,9 @@ class Predictor:
             except Exception:
                 logger.exception("Failed to initialize Gemini client")
 
+    def needs_clarification(self, request_text: str) -> bool:
+        return not _split_teams(request_text)
+
     async def predict(self, request_text: str) -> str:
         if self._gemini:
             try:
