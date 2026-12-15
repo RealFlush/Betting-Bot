@@ -1,124 +1,169 @@
 import asyncio
-import json
 import logging
-
-from mistralai import Mistral
+import re
+import time
+from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from bot.config import Config
-from bot.prompts.system_prompt import build_system_prompt
-from bot.services.search import web_search
+from bot.services.search import SearchResult, search
 
 logger = logging.getLogger(__name__)
 
-MAX_TOOL_ROUNDS = 6
+MAX_SNIPPETS_PER_SECTION = 3
+SNIPPET_LIMIT = 200
+SEARCH_DELAY_SECONDS = 1.0
 
-SEARCH_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "web_search",
-        "description": (
-            "Поиск актуальной информации в интернете: статистика матчей, "
-            "травмы, составы, коэффициенты, погода, новости команд."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Поисковый запрос (можно на любом языке)",
-                },
-            },
-            "required": ["query"],
-        },
-    },
+TEAM_SEPARATORS = (" vs ", " - ", " – ", " — ", " против ", " vs. ")
+
+NOISE_WORDS = {
+    "прогноз", "прогнозы", "прогнозна", "ставка", "ставки", "ставку", "анализ",
+    "матч", "матча", "матче", "тотал", "тотала", "исход", "коэффициент",
+    "коэффициенты", "и", "с", "на", "по", "для", "сделай", "дай", "напиши",
+    "please", "match", "game", "make", "give", "write",
 }
+
+OVER_WORDS = re.compile(r"\b(over|тб|больше|забьют|гол[оа]в?)\b", re.IGNORECASE)
+UNDER_WORDS = re.compile(r"\b(under|тм|меньше|не забьют)\b", re.IGNORECASE)
 
 
 class PredictionError(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class Section:
+    emoji: str
+    title: str
+    rows: list[SearchResult]
+
+
 class Predictor:
     def __init__(self, config: Config) -> None:
         self.config = config
-        self._client = Mistral(api_key=config.mistral_api_key)
-        self._system_prompt = build_system_prompt(
-            ref_link=config.ref_link,
-            group_link=config.group_link,
-            promo_code=config.promo_code,
-        )
 
     async def predict(self, request_text: str) -> str:
-        try:
-            return await asyncio.to_thread(self._predict_sync, request_text)
-        except PredictionError:
-            raise
-        except Exception:
-            logger.exception("Prediction failed")
+        report = await asyncio.to_thread(self._build_report, request_text)
+        if report is None:
             raise PredictionError(
-                "Не удалось получить ответ от Mistral AI. "
-                "Проверьте MISTRAL_API_KEY и лимиты подписки."
-            ) from None
-
-    def _predict_sync(self, request_text: str) -> str:
-        messages: list = [
-            {"role": "system", "content": self._system_prompt},
-            {"role": "user", "content": request_text},
-        ]
-
-        for _ in range(MAX_TOOL_ROUNDS):
-            response = self._client.chat.complete(
-                model=self.config.model,
-                messages=messages,
-                tools=[SEARCH_TOOL],
+                "Не удалось выполнить поиск: DuckDuckGo недоступен или заблокирован. "
+                "Попробуйте позже."
             )
-            message = response.choices[0].message
-            tool_calls = getattr(message, "tool_calls", None)
-            if not tool_calls:
-                text = (message.content or "").strip()
-                if not text:
-                    raise PredictionError(
-                        "Модель вернула пустой ответ. Попробуйте переформулировать запрос."
-                    )
-                return text
+        return report
 
-            messages.append(message)
-            for tool_call in tool_calls:
-                result = self._run_tool(tool_call)
-                messages.append(
-                    {
-                        "role": "tool",
-                        "name": "web_search",
-                        "content": result,
-                        "tool_call_id": tool_call.id,
-                    }
-                )
+    def _build_report(self, request_text: str) -> str | None:
+        topic = _clean_topic(request_text)
+        teams = _split_teams(request_text)
 
-        return self._final_answer(messages)
+        sections: list[Section] = []
+        all_rows: list[SearchResult] = []
 
-    def _final_answer(self, messages: list) -> str:
-        response = self._client.chat.complete(
-            model=self.config.model,
-            messages=messages
-            + [{"role": "user", "content": "Данных достаточно. Сформируй финальный отчёт."}],
+        plans: list[tuple[str, str, list[str]]] = []
+        if teams:
+            form_queries = [f"{team} recent form last 5 matches results" for team in teams]
+        else:
+            form_queries = [f"{topic} recent form last 5 matches results"]
+        plans.append(("📊", "Форма команд", form_queries))
+        plans.append(
+            ("🚑", "Травмы и дисквалификации", [f"{topic} team news injuries suspensions lineup"])
         )
-        text = (response.choices[0].message.content or "").strip()
-        if not text:
-            raise PredictionError(
-                "Модель вернула пустой ответ. Попробуйте переформулировать запрос."
-            )
-        return text
+        plans.append(("🎯", "Тактика и схемы", [f"{topic} predicted lineup formation tactics"]))
+        if teams:
+            plans.append(("⚔️", "История очных встреч", [f"{topic} head to head statistics"]))
+        plans.append(("💰", "Коэффициенты букмекеров", [f"{topic} betting odds"]))
+        plans.append(("📰", "Прогнозы аналитиков", [f"{topic} match preview prediction"]))
 
-    def _run_tool(self, tool_call) -> str:
-        function = tool_call.function
-        if function.name != "web_search":
-            return f"Ошибка: неизвестный инструмент {function.name}."
-        try:
-            arguments = json.loads(function.arguments or "{}")
-        except json.JSONDecodeError:
-            return "Ошибка: некорректные аргументы поиска."
-        query = str(arguments.get("query", "")).strip()
-        if not query:
-            return "Ошибка: пустой поисковый запрос."
-        logger.info("web_search: %s", query)
-        return web_search(query, self.config)
+        for emoji, title, queries in plans:
+            rows: list[SearchResult] = []
+            for query in queries:
+                found = search(query, self.config)
+                rows.extend(_dedupe(found, existing=[r.url for r in rows]))
+                if rows:
+                    break
+                time.sleep(SEARCH_DELAY_SECONDS)
+            sections.append(Section(emoji, title, rows[:MAX_SNIPPETS_PER_SECTION]))
+            all_rows.extend(rows)
+
+        if not any(section.rows for section in sections):
+            return None
+        return _render(topic, sections, all_rows)
+
+
+def _clean_topic(request_text: str) -> str:
+    words = re.findall(r"[\w\-]+", request_text, re.UNICODE)
+    kept = [w for w in words if w.lower() not in NOISE_WORDS and not w.isdigit()]
+    topic = " ".join(kept[:10])
+    return topic or request_text.strip()[:80]
+
+
+def _split_teams(request_text: str) -> list[str]:
+    lowered = request_text.lower()
+    for separator in TEAM_SEPARATORS:
+        if separator in lowered:
+            index = lowered.find(separator)
+            first = request_text[:index].strip(" .!,?")
+            second = request_text[index + len(separator):].strip(" .!,?")
+            first = _clean_topic(first)
+            second = _clean_topic(second)
+            if first and second:
+                return [first, second]
+    return []
+
+
+def _dedupe(rows: list[SearchResult], existing: list[str]) -> list[SearchResult]:
+    seen = set(existing)
+    unique: list[SearchResult] = []
+    for row in rows:
+        if row.url in seen:
+            continue
+        seen.add(row.url)
+        unique.append(row)
+    return unique
+
+
+def _snippet_text(row: SearchResult) -> str:
+    snippet = " ".join(row.snippet.split())
+    if not snippet:
+        snippet = " ".join(row.title.split())
+    return snippet[:SNIPPET_LIMIT]
+
+
+def _confidence(rows: list[SearchResult]) -> str:
+    domains = {urlparse(row.url).netloc for row in rows}
+    return "средняя" if len(domains) >= 3 else "низкая"
+
+
+def _totals_verdict(rows: list[SearchResult]) -> str:
+    text = " ".join(f"{row.title} {row.snippet}" for row in rows).lower()
+    over = len(OVER_WORDS.findall(text))
+    under = len(UNDER_WORDS.findall(text))
+    if over > under:
+        pick = "ТБ 2.5 (тотал больше 2.5 гола)"
+    elif under > over:
+        pick = "ТМ 2.5 (тотал меньше 2.5 гола)"
+    else:
+        pick = "рынок голов без явного сигнала — лучше пропустить"
+    return (
+        f"💡 Итог и ставка\n"
+        f"Предположение (не гарантия): по упоминаниям в открытых источниках "
+        f"наиболее обсуждаемый рынок — {pick}.\n"
+        f"Уверенность: низкая. Перед ставкой сверьте линию и составы за час до матча."
+    )
+
+
+def _render(topic: str, sections: list[Section], all_rows: list[SearchResult]) -> str:
+    lines = [f"⚽️ Аналитический отчёт: {topic}", ""]
+    for section in sections:
+        lines.append(f"{section.emoji} {section.title}")
+        if not section.rows:
+            lines.append("Актуальных данных не найдено — проверьте источники вручную.")
+            lines.append("Уверенность: низкая")
+        else:
+            for row in section.rows:
+                domain = urlparse(row.url).netloc.removeprefix("www.")
+                lines.append(f"• {_snippet_text(row)} (источник: {domain})")
+            lines.append(f"Подробнее: {section.rows[0].url}")
+            lines.append(f"Уверенность: {_confidence(section.rows)}")
+        lines.append("")
+    lines.append(_totals_verdict(all_rows))
+    return "\n".join(lines)
