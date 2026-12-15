@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from bot.config import Config
+from bot.prompts.system_prompt import build_system_prompt
 from bot.services.search import SearchResult, search
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,10 @@ class PredictionError(Exception):
     pass
 
 
+class GeminiQuotaError(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class Section:
     emoji: str
@@ -41,15 +46,64 @@ class Section:
 class Predictor:
     def __init__(self, config: Config) -> None:
         self.config = config
+        self._system_prompt = build_system_prompt(
+            ref_link=config.ref_link,
+            group_link=config.group_link,
+            promo_code=config.promo_code,
+        )
+        self._genai_types = None
+        self._gemini = None
+        try:
+            from google import genai
+            from google.genai import types
+
+            self._genai_types = types
+            self._gemini = genai.Client(api_key=config.gemini_api_key)
+        except Exception:
+            logger.exception("Gemini client is unavailable")
 
     async def predict(self, request_text: str) -> str:
+        if self._gemini:
+            try:
+                return await asyncio.to_thread(self._gemini_predict, request_text)
+            except PredictionError:
+                raise
+            except Exception:
+                logger.warning(
+                    "Gemini quota exceeded or unavailable, falling back to DuckDuckGo report",
+                    exc_info=True,
+                )
+
         report = await asyncio.to_thread(self._build_report, request_text)
         if report is None:
             raise PredictionError(
-                "Не удалось выполнить поиск: DuckDuckGo недоступен или заблокирован. "
-                "Попробуйте позже."
+                "Не удалось получить прогноз: Gemini недоступен (проверьте GEMINI_API_KEY и "
+                "лимиты free tier), резервный поиск DuckDuckGo тоже не сработал. Попробуйте позже."
             )
         return report
+
+    def _gemini_predict(self, request_text: str) -> str:
+        types = self._genai_types
+        try:
+            response = self._gemini.models.generate_content(
+                model=self.config.gemini_model,
+                contents=request_text,
+                config=types.GenerateContentConfig(
+                    system_instruction=self._system_prompt,
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                ),
+            )
+        except Exception as exc:
+            logger.warning("Gemini request failed: %s", exc)
+            if getattr(exc, "code", None) in (429, 500, 503):
+                raise GeminiQuotaError("Лимиты Gemini free tier исчерпаны или сервис недоступен.") from exc
+            raise PredictionError(
+                "Gemini недоступен. Проверьте GEMINI_API_KEY и лимиты free tier."
+            ) from exc
+        text = (getattr(response, "text", None) or "").strip()
+        if not text:
+            raise PredictionError("Gemini вернул пустой ответ. Попробуйте переформулировать запрос.")
+        return text
 
     def _build_report(self, request_text: str) -> str | None:
         topic = _clean_topic(request_text)
