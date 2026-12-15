@@ -56,11 +56,19 @@ class Predictor:
         try:
             from google import genai
             from google.genai import types
-
-            self._genai_types = types
-            self._gemini = genai.Client(api_key=config.gemini_api_key)
-        except Exception:
-            logger.exception("Gemini client is unavailable")
+        except ImportError:
+            logger.error(
+                "Библиотека google-genai не установлена или конфликтует с другим пакетом 'google'. "
+                "Активируйте окружение проекта и выполните: pip install -r requirements.txt. "
+                "Если не поможет: pip uninstall google google-genai -y && pip install google-genai. "
+                "Пока бот работает в резервном режиме DuckDuckGo без ИИ."
+            )
+        else:
+            try:
+                self._genai_types = types
+                self._gemini = genai.Client(api_key=config.gemini_api_key)
+            except Exception:
+                logger.exception("Failed to initialize Gemini client")
 
     async def predict(self, request_text: str) -> str:
         if self._gemini:
