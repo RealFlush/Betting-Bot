@@ -32,10 +32,6 @@ class PredictionError(Exception):
     pass
 
 
-class GeminiQuotaError(Exception):
-    pass
-
-
 @dataclass(frozen=True)
 class Section:
     emoji: str
@@ -74,19 +70,16 @@ class Predictor:
         if self._gemini:
             try:
                 return await asyncio.to_thread(self._gemini_predict, request_text)
-            except PredictionError:
-                raise
-            except Exception:
+            except PredictionError as exc:
                 logger.warning(
-                    "Gemini quota exceeded or unavailable, falling back to DuckDuckGo report",
-                    exc_info=True,
+                    "Gemini недоступен (%s). Переключаюсь на резервный режим DuckDuckGo.", exc
                 )
 
         report = await asyncio.to_thread(self._build_report, request_text)
         if report is None:
             raise PredictionError(
-                "Не удалось получить прогноз: Gemini недоступен (проверьте GEMINI_API_KEY и "
-                "лимиты free tier), резервный поиск DuckDuckGo тоже не сработал. Попробуйте позже."
+                "Не удалось получить прогноз: Gemini недоступен (причина — в логе консоли), "
+                "резервный поиск DuckDuckGo тоже не сработал. Попробуйте позже."
             )
         return report
 
@@ -103,11 +96,7 @@ class Predictor:
             )
         except Exception as exc:
             logger.warning("Gemini request failed: %s", exc)
-            if getattr(exc, "code", None) in (429, 500, 503):
-                raise GeminiQuotaError("Лимиты Gemini free tier исчерпаны или сервис недоступен.") from exc
-            raise PredictionError(
-                "Gemini недоступен. Проверьте GEMINI_API_KEY и лимиты free tier."
-            ) from exc
+            raise PredictionError(str(exc)[:300]) from exc
         text = (getattr(response, "text", None) or "").strip()
         if not text:
             raise PredictionError("Gemini вернул пустой ответ. Попробуйте переформулировать запрос.")
