@@ -75,7 +75,23 @@ class Predictor:
                     "Gemini недоступен (%s). Переключаюсь на резервный режим DuckDuckGo.", exc
                 )
 
-        report = await asyncio.to_thread(self._build_report, request_text)
+        try:
+            report = await asyncio.to_thread(self._build_report, request_text)
+        except PredictionError:
+            raise
+        except ModuleNotFoundError as exc:
+            logger.exception("Missing dependency for fallback search")
+            module = getattr(exc, "name", None) or str(exc).replace("No module named", "").strip("' ")
+            raise PredictionError(
+                f"Не установлена библиотека {module}. Активируйте окружение проекта и "
+                "выполните: pip install -r requirements.txt"
+            ) from exc
+        except Exception:
+            logger.exception("Fallback DuckDuckGo report failed")
+            raise PredictionError(
+                "Резервный поиск DuckDuckGo не сработал (причина — в логе консоли). "
+                "Попробуйте позже."
+            ) from None
         if report is None:
             raise PredictionError(
                 "Не удалось получить прогноз: Gemini недоступен (причина — в логе консоли), "
