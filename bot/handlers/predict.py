@@ -22,6 +22,16 @@ def register(router: Router, predictor: Predictor) -> None:
             await message.answer("Пришлите запрос текстом, например: Реал — Барселона, прогноз")
             return
 
+        if predictor.needs_clarification(message.text):
+            await message.answer(
+                "Укажите конкретный матч — напишите две команды через тире, например:\n\n"
+                "⚽️ <i>Арсенал — Челси, прогноз и тотал</i>\n"
+                "⚽️ <i>Реал vs Барселона, кто откроет счёт</i>\n\n"
+                "Можно добавить, что интересует: исход, тотал голов, карточки, угловые. "
+                "Без команд поиск соберёт данные по разным матчам и анализ будет неточным."
+            )
+            return
+
         await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
         try:
             report = await predictor.predict(message.text)
