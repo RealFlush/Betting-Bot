@@ -1,7 +1,7 @@
 import logging
 
 from aiogram import Bot, Router
-from aiogram.enums import ChatAction, ParseMode
+from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Message
 
@@ -36,7 +36,7 @@ def register(router: Router, predictor: Predictor) -> None:
         report = ensure_referral_block(report, predictor.config)
         for chunk in _split(report, MAX_MESSAGE_LENGTH):
             try:
-                await message.answer(chunk, parse_mode=ParseMode.NONE)
+                await message.answer(chunk, parse_mode=None)
             except TelegramBadRequest:
                 await message.answer(chunk)
 
