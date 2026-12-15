@@ -32,11 +32,14 @@ def search(query: str, config: Config) -> list[SearchResult]:
 
 
 def _ddg_search(query: str) -> list[SearchResult]:
-    from duckduckgo_search import DDGS
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        from duckduckgo_search import DDGS
 
     try:
-        with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=MAX_RESULTS))
+        ddgs = DDGS()
+        results = list(ddgs.text(query, max_results=MAX_RESULTS))
     except Exception as exc:
         logger.warning("DuckDuckGo search failed for %r: %s", query, exc)
         return []

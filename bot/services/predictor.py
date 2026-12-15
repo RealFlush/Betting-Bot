@@ -72,10 +72,35 @@ class Predictor:
                 return await asyncio.to_thread(self._gemini_predict, request_text)
             except PredictionError as exc:
                 logger.warning(
-                    "Gemini недоступен (%s). Переключаюсь на резервный режим DuckDuckGo.", exc
+                    "Gemini с поиском Google недоступен (%s). Пробую Gemini с данными из DuckDuckGo.",
+                    exc,
                 )
+                try:
+                    return await asyncio.to_thread(self._gemini_with_context, request_text)
+                except PredictionError as context_exc:
+                    logger.warning(
+                        "Gemini без grounding тоже недоступен (%s). "
+                        "Переключаюсь на резервный отчёт из DuckDuckGo.",
+                        context_exc,
+                    )
 
-        report = await asyncio.to_thread(self._build_report, request_text)
+        try:
+            report = await asyncio.to_thread(self._build_report, request_text)
+        except PredictionError:
+            raise
+        except ModuleNotFoundError as exc:
+            logger.exception("Missing dependency for fallback search")
+            module = getattr(exc, "name", None) or str(exc).replace("No module named", "").strip("' ")
+            raise PredictionError(
+                f"Не установлена библиотека {module}. Активируйте окружение проекта и "
+                "выполните: pip install -r requirements.txt"
+            ) from exc
+        except Exception:
+            logger.exception("Fallback DuckDuckGo report failed")
+            raise PredictionError(
+                "Резервный поиск DuckDuckGo не сработал (причина — в логе консоли). "
+                "Попробуйте позже."
+            ) from None
         if report is None:
             raise PredictionError(
                 "Не удалось получить прогноз: Gemini недоступен (причина — в логе консоли), "
@@ -102,7 +127,35 @@ class Predictor:
             raise PredictionError("Gemini вернул пустой ответ. Попробуйте переформулировать запрос.")
         return text
 
-    def _build_report(self, request_text: str) -> str | None:
+    def _gemini_with_context(self, request_text: str) -> str:
+        types = self._genai_types
+        topic, sections, _ = self._collect(request_text)
+        context = _format_context(sections)
+        if not context:
+            raise PredictionError("Поиск DuckDuckGo не дал данных для контекста.")
+        contents = (
+            f"{request_text}\n\n"
+            "Данные из поиска DuckDuckGo (сниппеты с источниками):\n\n"
+            f"{context}\n\n"
+            "На основе этих данных составь аналитический отчёт по шаблону из инструкции. "
+            "Разделы, по которым данных не хватает, помечай как требующие уточнения, "
+            "а не выдумывай факты."
+        )
+        try:
+            response = self._gemini.models.generate_content(
+                model=self.config.gemini_model,
+                contents=contents,
+                config=types.GenerateContentConfig(system_instruction=self._system_prompt),
+            )
+        except Exception as exc:
+            logger.warning("Gemini request without grounding failed: %s", exc)
+            raise PredictionError(str(exc)[:300]) from exc
+        text = (getattr(response, "text", None) or "").strip()
+        if not text:
+            raise PredictionError("Gemini вернул пустой ответ. Попробуйте переформулировать запрос.")
+        return text
+
+    def _collect(self, request_text: str) -> tuple[str, list[Section], list[SearchResult]]:
         topic = _clean_topic(request_text)
         teams = _split_teams(request_text)
 
@@ -134,7 +187,10 @@ class Predictor:
                 time.sleep(SEARCH_DELAY_SECONDS)
             sections.append(Section(emoji, title, rows[:MAX_SNIPPETS_PER_SECTION]))
             all_rows.extend(rows)
+        return topic, sections, all_rows
 
+    def _build_report(self, request_text: str) -> str | None:
+        topic, sections, all_rows = self._collect(request_text)
         if not any(section.rows for section in sections):
             return None
         return _render(topic, sections, all_rows)
@@ -200,6 +256,19 @@ def _totals_verdict(rows: list[SearchResult]) -> str:
         f"наиболее обсуждаемый рынок — {pick}.\n"
         f"Уверенность: низкая. Перед ставкой сверьте линию и составы за час до матча."
     )
+
+
+def _format_context(sections: list[Section]) -> str:
+    blocks: list[str] = []
+    for section in sections:
+        if not section.rows:
+            continue
+        lines = [f"{section.title}:"]
+        for row in section.rows:
+            domain = urlparse(row.url).netloc.removeprefix("www.")
+            lines.append(f"- {_snippet_text(row)} (источник: {domain}, {row.url})")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
 def _render(topic: str, sections: list[Section], all_rows: list[SearchResult]) -> str:
