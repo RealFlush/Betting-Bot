@@ -3,6 +3,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from urllib.parse import urlparse
 
 from bot.config import Config
@@ -138,6 +139,11 @@ class Predictor:
             raise PredictionError("Поиск DuckDuckGo не дал данных для контекста.")
         contents = (
             f"{request_text}\n\n"
+            "ВАЖНО: пользователь просит прогноз на ПРЕДСТОЯЩИЙ матч этих команд. "
+            "В данных могут быть сведения о сыгранных встречах — используй их только как "
+            "текущую форму и историю. Найди в данных дату ближайшей будущей встречи; "
+            "если её нет — честно скажи, что дата следующего матча не определена, и сделай "
+            "прогноз по форме на будущий матч, не разбирая сыгранный.\n\n"
             "Данные из поиска DuckDuckGo (сниппеты с источниками):\n\n"
             f"{context}\n\n"
             "На основе этих данных составь аналитический отчёт по шаблону из инструкции. "
@@ -171,6 +177,17 @@ class Predictor:
         else:
             form_queries = [f"{topic} recent form last 5 matches results"]
         plans.append(("📊", "Форма команд", form_queries))
+        month_year = datetime.now().strftime("%B %Y")
+        plans.append(
+            (
+                "📅",
+                "Расписание и ближайший матч",
+                [
+                    f"{topic} next match fixture {month_year}",
+                    f"{topic} fixtures upcoming matches schedule",
+                ],
+            )
+        )
         plans.append(
             ("🚑", "Травмы и дисквалификации", [f"{topic} team news injuries suspensions lineup"])
         )
@@ -178,7 +195,7 @@ class Predictor:
         if teams:
             plans.append(("⚔️", "История очных встреч", [f"{topic} head to head statistics"]))
         plans.append(("💰", "Коэффициенты букмекеров", [f"{topic} betting odds"]))
-        plans.append(("📰", "Прогнозы аналитиков", [f"{topic} match preview prediction"]))
+        plans.append(("📰", "Прогнозы аналитиков", [f"{topic} next match preview prediction"]))
 
         for emoji, title, queries in plans:
             rows: list[SearchResult] = []

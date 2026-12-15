@@ -7,6 +7,7 @@ from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Message
 
+from bot.services.formatting import markdown_to_telegram_html
 from bot.services.predictor import PredictionError, Predictor
 from bot.services.referral import ensure_referral_block
 
@@ -71,8 +72,9 @@ def register(router: Router, predictor: Predictor) -> None:
         report = ensure_referral_block(report, predictor.config)
         first_chunk = True
         for chunk in _split(report, MAX_MESSAGE_LENGTH):
+            html = markdown_to_telegram_html(chunk)
             try:
-                await message.answer(chunk, parse_mode=None)
+                await message.answer(html)
             except TelegramBadRequest:
                 await message.answer(chunk)
             if first_chunk:
