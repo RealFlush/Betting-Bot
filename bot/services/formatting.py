@@ -1,7 +1,7 @@
 import re
 from html import escape
 
-_HEADING_RE = re.compile(r"^#{1,6}\s*(.+?)\s*#", re.MULTILINE)
+_HEADING_RE = re.compile(r"^#{1,6}[ \t]*(.+?)[ \t]*#*[ \t]*$", re.MULTILINE)
 _BOLD_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
 _BOLD2_RE = re.compile(r"__(.+?)__", re.DOTALL)
 _CODE_RE = re.compile(r"`([^`\n]+)`")
