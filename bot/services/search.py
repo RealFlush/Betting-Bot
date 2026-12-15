@@ -22,16 +22,16 @@ class SearchResult:
     snippet: str
 
 
-def search(query: str, config: Config) -> list[SearchResult]:
+def search(query: str, config: Config, timelimit: str | None = None) -> list[SearchResult]:
     if config.google_api_key and config.google_cse_id:
         try:
-            return _google_search(query, config)
+            return _google_search(query, config, timelimit)
         except Exception as exc:
             logger.warning("Google CSE search failed: %s", exc)
-    return _ddg_search(query)
+    return _ddg_search(query, timelimit)
 
 
-def _ddg_search(query: str) -> list[SearchResult]:
+def _ddg_search(query: str, timelimit: str | None = None) -> list[SearchResult]:
     try:
         from ddgs import DDGS
     except ImportError:
@@ -39,7 +39,7 @@ def _ddg_search(query: str) -> list[SearchResult]:
 
     try:
         ddgs = DDGS()
-        results = list(ddgs.text(query, max_results=MAX_RESULTS))
+        results = list(ddgs.text(query, max_results=MAX_RESULTS, timelimit=timelimit))
     except Exception as exc:
         logger.warning("DuckDuckGo search failed for %r: %s", query, exc)
         return []
@@ -55,13 +55,14 @@ def _ddg_search(query: str) -> list[SearchResult]:
     ]
 
 
-def _google_search(query: str, config: Config) -> list[SearchResult]:
+def _google_search(query: str, config: Config, timelimit: str | None = None) -> list[SearchResult]:
     params = urllib.parse.urlencode(
         {
             "key": config.google_api_key,
             "cx": config.google_cse_id,
             "q": query,
             "num": MAX_RESULTS,
+            **({"dateRestrict": f"{timelimit}1"} if timelimit in ("d", "w", "m", "y") else {}),
         }
     )
     request = urllib.request.Request(

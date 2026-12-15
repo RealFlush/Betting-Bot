@@ -1,4 +1,6 @@
+import asyncio
 import logging
+from contextlib import suppress
 
 from aiogram import Bot, Router
 from aiogram.enums import ChatAction
@@ -13,6 +15,11 @@ logger = logging.getLogger(__name__)
 router = Router()
 
 MAX_MESSAGE_LENGTH = 4000
+
+STATUS_TEXT = (
+    "🔍 Собираю актуальные данные: форма команд, травмы, коэффициенты...\n"
+    "⏳ Аналитика займёт 1–2 минуты — прогноз придёт следующим сообщением."
+)
 
 
 def register(router: Router, predictor: Predictor) -> None:
@@ -32,23 +39,46 @@ def register(router: Router, predictor: Predictor) -> None:
             )
             return
 
-        await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+        status = await message.answer(STATUS_TEXT)
+
+        async def keep_typing() -> None:
+            while True:
+                await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+                await asyncio.sleep(4)
+
+        typing_task = asyncio.create_task(keep_typing())
+        report: str | None = None
+        error_text: str | None = None
         try:
-            report = await predictor.predict(message.text)
-        except PredictionError as exc:
-            await message.answer(str(exc))
-            return
-        except Exception:
-            logger.exception("Prediction failed for chat %s", message.chat.id)
-            await message.answer("Произошла непредвиденная ошибка. Попробуйте позже.")
+            try:
+                report = await predictor.predict(message.text)
+            except PredictionError as exc:
+                error_text = str(exc)
+            except Exception:
+                logger.exception("Prediction failed for chat %s", message.chat.id)
+                error_text = "Произошла непредвиденная ошибка. Попробуйте позже."
+        finally:
+            typing_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await typing_task
+
+        if error_text is not None:
+            with suppress(TelegramBadRequest):
+                await status.delete()
+            await message.answer(error_text)
             return
 
         report = ensure_referral_block(report, predictor.config)
+        first_chunk = True
         for chunk in _split(report, MAX_MESSAGE_LENGTH):
             try:
                 await message.answer(chunk, parse_mode=None)
             except TelegramBadRequest:
                 await message.answer(chunk)
+            if first_chunk:
+                first_chunk = False
+                with suppress(TelegramBadRequest):
+                    await status.delete()
 
 
 def _split(text: str, limit: int) -> list[str]:

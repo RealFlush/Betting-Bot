@@ -183,8 +183,11 @@ class Predictor:
         for emoji, title, queries in plans:
             rows: list[SearchResult] = []
             for query in queries:
-                found = search(query, self.config)
+                found = search(query, self.config, timelimit="m")
                 rows.extend(_dedupe(found, existing=[r.url for r in rows]))
+                if not found:
+                    found = search(query, self.config)
+                    rows.extend(_dedupe(found, existing=[r.url for r in rows]))
                 if rows:
                     break
                 time.sleep(SEARCH_DELAY_SECONDS)
